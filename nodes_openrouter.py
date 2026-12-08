@@ -7,7 +7,7 @@ import torch
 
 import comfy.model_management
 from comfy_api.latest import InputImpl, Types, io
-from comfy_api_nodes.util.conversions import bytesio_to_image_tensor, tensor_to_data_uri, video_to_base64_string
+from comfy_api_nodes.util.conversions import audio_input_to_mp3, bytesio_to_image_tensor, tensor_to_data_uri, video_to_base64_string
 
 from . import openrouter, sockets
 from .nodes_keys import OpenRouterKey
@@ -35,6 +35,13 @@ def image_urls(images):
 def video_url(video):
     data = video_to_base64_string(video, Types.VideoContainer.MP4, Types.VideoCodec.H264)
     return {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{data}"}}
+
+
+def audio_url(audio):
+    # First clip of a batch. Seedance takes MP3 and WAV.
+    clip = {"waveform": audio["waveform"][:1], "sample_rate": audio["sample_rate"]}
+    data = base64.b64encode(audio_input_to_mp3(clip).getvalue()).decode()
+    return {"type": "audio_url", "audio_url": {"url": f"data:audio/mpeg;base64,{data}"}}
 
 
 def run_info(api_key, model, usage, start):
@@ -205,6 +212,7 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
                 io.Image.Input("last_frame", optional=True),
                 io.Video.Input("reference_video", optional=True, tooltip="Only for models with video references."),
                 reference_input(),
+                io.Audio.Input("reference_audio", optional=True, tooltip="Only for models with audio references."),
             ],
             outputs=[io.Video.Output(), io.String.Output(display_name="info")],
         )
@@ -217,7 +225,7 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
         return sockets.check(model, openrouter.inputs("videos", model), sockets.linked(input_types))
 
     @classmethod
-    def execute(cls, api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None):
+    def execute(cls, api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None, reference_audio=None):
         caps = openrouter.capabilities("videos", model)
         payload = {"model": model, "prompt": prompt}
         if duration != "auto":
@@ -238,6 +246,8 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
         references = image_urls(reference_images.values()) if reference_images else []
         if reference_video is not None:
             references.append(video_url(reference_video))
+        if reference_audio is not None:
+            references.append(audio_url(reference_audio))
         if references:
             payload["input_references"] = references
 

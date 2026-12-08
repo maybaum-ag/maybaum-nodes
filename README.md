@@ -64,7 +64,7 @@ Bildgenerierung über die Bild-Modelle von OpenRouter.
 
 Videogenerierung über die Video-Modelle von OpenRouter.
 
-- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder, Referenzvideo.
+- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder, Referenzvideo, Referenzaudio. Video und Audio nur bei Modellen, die das angeben, z. B. Seedance 2.
 - **Optionen je nach Modell:** Dauer, Auflösung, Seitenverhältnis, Audio, Seed.
 - **Ausgänge:** Video, `info`.
 
@@ -78,9 +78,9 @@ Bildgenerierung und -bearbeitung über fal: Text-to-Image- und Edit-Modelle, z. 
 
 ### fal Video
 
-Videogenerierung über fal: Text-to-Video- und Image-to-Video-Modelle, z. B. Kling, Veo, MiniMax, Wan.
+Videogenerierung über fal: Text-to-Video-, Image-to-Video- und Reference-to-Video-Modelle, z. B. Seedance, Kling, Veo, MiniMax, Wan.
 
-- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder.
+- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder, Referenzvideos, Referenzaudio. Im Prompt als @Image1, @Video1, @Audio1 ansprechbar, je nach Modell.
 - **Optionen je nach Modell:** Negativ-Prompt, Dauer, Seitenverhältnis, Auflösung, Audio, Seed.
 - **Ausgänge:** Video, `info`.
 

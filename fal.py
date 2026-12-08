@@ -41,6 +41,10 @@ def _any(eid, meta):
     return True
 
 
+def _reference(eid, meta):
+    return "reference-to-video" in eid.lower()
+
+
 # Live search on fal per node: (category, search word or None, keep). keep() drops hits that are not this task.
 TASKS = {
     "image_upscale": [("image-to-image", "upscale", _upscaler)],
@@ -48,9 +52,10 @@ TASKS = {
     "video_interpolate": [("video-to-video", "interpolat", _any)],
     "image_inpaint": [("image-to-image", q, _inpainter) for q in ("inpaint", "fill", "eraser")],
     "image": [("text-to-image", None, _any), *(("image-to-image", q, _editor) for q in EDIT_WORDS)],
-    "video": [("text-to-video", None, _any), ("image-to-video", None, _any)],
+    # Some reference-to-video models, e.g. Kling v4 and Wan 3.0, are filed under video-to-video.
+    "video": [("text-to-video", None, _any), ("image-to-video", None, _any), ("video-to-video", "reference-to-video", _reference)],
 }
-# Optional node image input -> model parameters it fills, first match wins. An array parameter takes several images.
+# Optional node media input -> model parameters it fills, first match wins. An array parameter takes several files.
 INPUTS = {
     "image_inpaint": {"reference_image": ("reference_image_url",)},
     "image": {"reference_images": ("image_urls", "image_url")},
@@ -58,6 +63,8 @@ INPUTS = {
         "first_frame": ("image_url", "first_frame_url", "start_image_url"),
         "last_frame": ("tail_image_url", "last_frame_url", "end_image_url"),
         "reference_images": ("image_urls", "reference_image_urls"),
+        "reference_videos": ("video_urls", "reference_video_urls"),
+        "reference_audio": ("audio_urls", "reference_audio_urls"),
     },
 }
 # Node widget -> model parameters it fills, first match wins.
@@ -193,7 +200,7 @@ def params(endpoint_id):
 
 
 def image_inputs(endpoint_id, task):
-    """Node image inputs the model takes: {input: {name, list, required}}."""
+    """Node media inputs the model takes: {input: {name, list, required}}."""
     schema = _schema(endpoint_id)
     props = schema.get("properties", {})
     found = {}
