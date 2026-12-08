@@ -9,7 +9,7 @@ from server import PromptServer
 
 import comfy.model_management
 
-from . import keys
+from . import errors, keys
 
 API_URL = "https://api.fal.ai/v1"
 QUEUE_URL = "https://queue.fal.run"
@@ -273,33 +273,30 @@ def estimate(endpoint_id, task, values):
 
 def upload(alias, data, content_type, file_name):
     """Uploads to the fal CDN like the official fal_client and returns the URL."""
-    res = requests.post(f"{REST_URL}/storage/auth/token", params={"storage_type": "fal-cdn-v3"}, headers={"Authorization": f"Key {keys.get(alias, 'fal')}"}, json={}, timeout=30)
-    if not res.ok:
-        raise RuntimeError(f"fal upload token · Status {res.status_code}: {res.text[:500]}")
-    token = res.json()
-    res = requests.post(
-        f"{CDN_URL}/files/upload",
+    what = f"Uploading {file_name} to fal"
+    token = errors.send("fal", what, "POST", f"{REST_URL}/storage/auth/token", params={"storage_type": "fal-cdn-v3"}, headers={"Authorization": f"Key {keys.get(alias, 'fal')}"}, json={}, timeout=30).json()
+    res = errors.send(
+        "fal", what, "POST", f"{CDN_URL}/files/upload",
         headers={"Authorization": f"{token['token_type']} {token['token']}", "Content-Type": content_type, "X-Fal-File-Name": file_name, "X-Fal-Object-Lifecycle": LIFECYCLE},
         data=data,
         timeout=600,
     )
-    if not res.ok:
-        raise RuntimeError(f"fal upload · Status {res.status_code}: {res.text[:500]}")
     return res.json()["access_url"]
 
 
 def run(alias, endpoint_id, payload):
     """Runs a model through the fal queue and returns its result."""
+    what = f"Model '{endpoint_id}'"
     headers = {"Authorization": f"Key {keys.get(alias, 'fal')}"}
-    res = requests.post(f"{QUEUE_URL}/{endpoint_id}", headers={**headers, "X-Fal-Object-Lifecycle-Preference": LIFECYCLE}, json=payload, timeout=120)
-    if not res.ok:
-        raise RuntimeError(f"fal {endpoint_id} · Status {res.status_code}: {res.text[:500]}")
-    job = res.json()
+    job = errors.send("fal", what, "POST", f"{QUEUE_URL}/{endpoint_id}", headers={**headers, "X-Fal-Object-Lifecycle-Preference": LIFECYCLE}, json=payload, timeout=120).json()
     start = time.time()
     status = "IN_QUEUE"
     while status in ("IN_QUEUE", "IN_PROGRESS"):
         if time.time() - start > JOB_TIMEOUT:
-            raise RuntimeError(f"fal job {job['request_id']} not finished after {JOB_TIMEOUT // 60} min. Stopped waiting, the job may still run and be billed at fal.")
+            raise RuntimeError(
+                f"Model '{endpoint_id}' did not finish within {JOB_TIMEOUT // 60} min, so the node stopped waiting. "
+                f"The job may still run and be billed at fal (request {job['request_id']}). Check the result in the fal dashboard before running again."
+            )
         time.sleep(3)
         try:
             comfy.model_management.throw_exception_if_processing_interrupted()
@@ -312,18 +309,14 @@ def run(alias, endpoint_id, payload):
             continue
         if res.status_code < 500:
             if not res.ok:
-                raise RuntimeError(f"fal job {job['request_id']} · Status {res.status_code}: {res.text[:500]}")
+                raise errors.http("fal", what, res)
             status = res.json()["status"]
-    res = requests.get(job["response_url"], headers=headers, timeout=120)
-    if not res.ok:
-        raise RuntimeError(f"fal job {job['request_id']} · Status {res.status_code}: {res.text[:500]}")
-    return res.json()
+    # Errors of the model itself, e.g. a rejected input, come with the result.
+    return errors.send("fal", what, "GET", job["response_url"], headers=headers, timeout=120).json()
 
 
 def download(url):
-    res = requests.get(url, timeout=600)
-    res.raise_for_status()
-    return res.content
+    return errors.send("fal", "Downloading the result from fal", "GET", url, timeout=600).content
 
 
 routes = PromptServer.instance.routes

@@ -64,7 +64,8 @@ Bildgenerierung über die Bild-Modelle von OpenRouter.
 
 Videogenerierung über die Video-Modelle von OpenRouter.
 
-- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder, Referenzvideo, Referenzaudio. Video und Audio nur bei Modellen, die das angeben, z. B. Seedance 2.
+- **Eingänge:** Prompt, Start- und Endbild, Referenzbilder.
+- **Referenzvideo geht nicht:** OpenRouter nimmt Referenzvideos nur als öffentliche HTTPS-URL an. Ist eines angeschlossen, bricht der Node vor dem Lauf ab. Für Seedance mit Referenzvideo den Node fal Video verwenden.
 - **Optionen je nach Modell:** Dauer, Auflösung, Seitenverhältnis, Audio, Seed.
 - **Ausgänge:** Video, `info`.
 

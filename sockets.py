@@ -13,5 +13,5 @@ def check(model, uses, connected):
             usable = ", ".join(n for n, u in uses.items() if u != "unused") or "none"
             return f"Model '{model}' takes no {name}. Disconnect it or pick another model. Inputs this model uses: {usable}."
         if use == "required" and name not in connected:
-            return f"Model '{model}' needs {name}. Connect it."
+            return f"Model '{model}' needs {name}. Connect an input to {name} or pick another model."
     return True

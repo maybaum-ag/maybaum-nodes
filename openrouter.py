@@ -6,7 +6,7 @@ import requests
 from aiohttp import web
 from server import PromptServer
 
-from . import keys
+from . import errors, keys
 
 API_URL = "https://openrouter.ai/api/v1"
 HEADERS = {"HTTP-Referer": "https://maybaum.ch", "X-Title": "Maybaum Custom Nodes"}
@@ -21,12 +21,19 @@ _endpoints = {}
 RASTER_FORMATS = ("png", "jpeg", "webp")
 
 
-def request(alias, method, path, timeout=600, **kwargs):
-    res = requests.request(method, API_URL + path, headers={**HEADERS, "Authorization": f"Bearer {keys.get(alias, 'openrouter')}"}, timeout=timeout, **kwargs)
+def request(alias, what, method, path, timeout=600, **kwargs):
+    """what: what the user asked for, e.g. "Video generation with 'model'", for the error text."""
+    try:
+        res = requests.request(method, API_URL + path, headers={**HEADERS, "Authorization": f"Bearer {keys.get(alias, 'openrouter')}"}, timeout=timeout, **kwargs)
+    except requests.RequestException as e:
+        raise errors.unreachable("OpenRouter", what, e) from e
     if res.status_code == 404 and "BYOK" in res.text:
-        raise RuntimeError(f"Model only runs at OpenRouter with your own key for its provider (BYOK). Add that key in the OpenRouter settings or pick another model. {res.text[:300]}")
+        raise RuntimeError(
+            f"{what} failed. This model only runs at OpenRouter with your own key for its provider (BYOK). "
+            f"Add that key in the OpenRouter settings under Integrations, or pick another model.\nDetails from OpenRouter (404): {errors.detail(res)}"
+        )
     if not res.ok:
-        raise RuntimeError(f"OpenRouter {method} {path} · Status {res.status_code}: {res.text[:500]}")
+        raise errors.http("OpenRouter", what, res)
     return res
 
 
@@ -108,7 +115,7 @@ def capabilities(kind, model):
 
 def inputs(kind, model):
     """See sockets.py. OpenRouter states input modalities for language models, reference images for
-    image models and frames and reference modalities for video models."""
+    image models and frames for video models."""
     if kind == "chat":
         modalities = _load_models(kind).get(model, {}).get("architecture", {}).get("input_modalities") or []
         return {"images": "optional" if "image" in modalities else "unused", "video": "optional" if "video" in modalities else "unused"}
@@ -117,14 +124,10 @@ def inputs(kind, model):
         if references is None:
             return {"reference_images": "unused"}
         return {"reference_images": "required" if references.get("min", 0) > 0 else "optional"}
-    entry = _load_models(kind).get(model, {})
-    frames = entry.get("supported_frame_images") or []
+    frames = _load_models(kind).get(model, {}).get("supported_frame_images") or []
     uses = {name: "optional" if name in frames else "unused" for name in ("first_frame", "last_frame")}
-    # Video and audio references only go to models that list the modality, POST /videos rejects them otherwise.
-    modalities = {m.get("type") for m in entry.get("input_modalities") or []}
-    required = set(entry.get("required_input_modalities") or [])
-    for name, modality in (("reference_video", "video"), ("reference_audio", "audio")):
-        uses[name] = "required" if modality in required else "optional" if modality in modalities else "unused"
+    # POST /videos takes video references only as public HTTPS URLs, which the node cannot provide.
+    uses["reference_video"] = "unused"
     return uses
 
 
@@ -133,20 +136,20 @@ def check_options(kind, model, **values):
     try:
         models = _load_models(kind)
     except requests.RequestException as e:
-        return f"Could not load model list from OpenRouter: {type(e).__name__}"
+        return f"Could not load the model list from OpenRouter ({type(e).__name__}). Check the internet connection, then run again."
     if model not in models:
-        return f"Model '{model}' is not available on OpenRouter."
+        return f"Model '{model}' is no longer offered by OpenRouter. Pick another model in the model list."
     caps = capabilities(kind, model)
     for name, value in values.items():
         if name == "batch":
             if not 1 <= value <= caps.get("batch", 1):
-                return f"batch {value}: model '{model}' allows 1 to {caps.get('batch', 1)}."
+                return f"Model '{model}' makes at most {caps.get('batch', 1)} images per run. Set batch to {caps.get('batch', 1)} or less."
         elif isinstance(value, bool):
             if value and name not in caps:
-                return f"{name}: model '{model}' does not support this."
+                return f"Model '{model}' does not support {name}. Turn {name} off or pick another model."
         elif value != "auto" and value not in caps.get(name, []):
             allowed = ", ".join(["auto", *caps.get(name, [])])
-            return f"{name} '{value}' is not possible with model '{model}'. Allowed: {allowed}."
+            return f"Model '{model}' does not support {name} '{value}'. Set {name} to one of: {allowed}."
     return True
 
 
