@@ -6,7 +6,7 @@ import torch
 
 import comfy.utils
 from comfy_api.latest import InputImpl, Types, io
-from comfy_api_nodes.util.conversions import bytesio_to_image_tensor, tensor_to_bytesio
+from comfy_api_nodes.util.conversions import audio_input_to_mp3, bytesio_to_image_tensor, tensor_to_bytesio
 
 from . import fal, sockets
 from .nodes_keys import FalKey
@@ -90,15 +90,16 @@ def check_inputs(model, task, widgets, connected, given=()):
     return True
 
 
-def upload_inputs(api_key, model, task, images):
-    """Uploads images to the model parameters they fill. images: {node input: [image, ...]}."""
+def upload_inputs(api_key, model, task, files):
+    """Uploads images, videos and audio to the model parameters they fill. files: {node input: [file, ...]}."""
     found = fal.image_inputs(model, task)
     payload = {}
-    for name, frames in images.items():
+    for name, items in files.items():
         param = found[name]
-        if not param["list"] and len(frames) > 1:
-            raise ValueError(f"Model '{model}' takes one image on {name}, got {len(frames)}.")
-        urls = [upload_image(api_key, frame) for frame in frames]
+        if not param["list"] and len(items) > 1:
+            raise ValueError(f"Model '{model}' takes one file on {name}, got {len(items)}.")
+        upload = UPLOADS.get(name, upload_image)
+        urls = [upload(api_key, item) for item in items]
         payload[param["name"]] = urls if param["list"] else urls[0]
     return payload
 
@@ -167,6 +168,20 @@ def resize_to(image, height, width):
 
 def upload_image(api_key, image):
     return fal.upload(api_key, tensor_to_bytesio(image, total_pixels=None).getvalue(), "image/png", "input.png")
+
+
+def upload_audio(api_key, audio):
+    return fal.upload(api_key, audio_input_to_mp3(audio).getvalue(), "audio/mpeg", "input.mp3")
+
+
+def split_audio(audio):
+    """An AUDIO batch as single clips, the converter takes one at a time."""
+    waveform = audio["waveform"]
+    return [{"waveform": waveform[i : i + 1], "sample_rate": audio["sample_rate"]} for i in range(waveform.shape[0])]
+
+
+# Node input -> upload function. Everything else is an image.
+UPLOADS = {"reference_videos": upload_video, "reference_audio": upload_audio}
 
 
 class MaybaumFalImageUpscale(io.ComfyNode):
@@ -353,7 +368,7 @@ class MaybaumFalVideo(io.ComfyNode):
             node_id="MaybaumFalVideo",
             display_name="fal Video",
             category="Maybaum",
-            description="Generates videos from text or images via fal.",
+            description="Generates videos from text, images, reference videos or audio via fal.",
             inputs=[
                 FalKey.Input("api_key", display_name="API Key"),
                 io.Combo.Input("model", options=[]),
@@ -361,6 +376,16 @@ class MaybaumFalVideo(io.ComfyNode):
                 io.Image.Input("first_frame", optional=True),
                 io.Image.Input("last_frame", optional=True),
                 reference_input(),
+                io.Autogrow.Input(
+                    "reference_videos",
+                    template=io.Autogrow.TemplatePrefix(io.Video.Input("video"), prefix="video_", min=0, max=10),
+                    tooltip="In the prompt as @Video1, @Video2, ... for models like Seedance.",
+                ),
+                io.Autogrow.Input(
+                    "reference_audio",
+                    template=io.Autogrow.TemplatePrefix(io.Audio.Input("audio"), prefix="audio_", min=0, max=10),
+                    tooltip="In the prompt as @Audio1, @Audio2, ... Accepts batches.",
+                ),
             ],
             outputs=[io.Video.Output(), io.String.Output(display_name="info")],
         )
@@ -373,12 +398,16 @@ class MaybaumFalVideo(io.ComfyNode):
         return check_inputs(model, "video", VIDEO_WIDGETS, sockets.linked(input_types))
 
     @classmethod
-    def execute(cls, api_key, model, first_frame=None, last_frame=None, reference_images=None, **values):
+    def execute(cls, api_key, model, first_frame=None, last_frame=None, reference_images=None, reference_videos=None, reference_audio=None, **values):
         start = time.time()
         payload = model_payload(model, values)
-        images = {name: [image[0]] for name, image in (("first_frame", first_frame), ("last_frame", last_frame)) if image is not None}
+        files = {name: [image[0]] for name, image in (("first_frame", first_frame), ("last_frame", last_frame)) if image is not None}
         if reference_images:
-            images["reference_images"] = [image for batch in reference_images.values() for image in batch]
-        payload.update(upload_inputs(api_key, model, "video", images))
+            files["reference_images"] = [image for batch in reference_images.values() for image in batch]
+        if reference_videos:
+            files["reference_videos"] = [video for video in reference_videos.values() if video is not None]
+        if reference_audio:
+            files["reference_audio"] = [clip for audio in reference_audio.values() if audio is not None for clip in split_audio(audio)]
+        payload.update(upload_inputs(api_key, model, "video", {name: items for name, items in files.items() if items}))
         result = fal.run(api_key, model, payload)
         return video_output(api_key, model, start, fal.download(first_url(result, "video")))

@@ -108,7 +108,7 @@ def capabilities(kind, model):
 
 def inputs(kind, model):
     """See sockets.py. OpenRouter states input modalities for language models, reference images for
-    image models and frames for video models."""
+    image models and frames and reference modalities for video models."""
     if kind == "chat":
         modalities = _load_models(kind).get(model, {}).get("architecture", {}).get("input_modalities") or []
         return {"images": "optional" if "image" in modalities else "unused", "video": "optional" if "video" in modalities else "unused"}
@@ -117,8 +117,15 @@ def inputs(kind, model):
         if references is None:
             return {"reference_images": "unused"}
         return {"reference_images": "required" if references.get("min", 0) > 0 else "optional"}
-    frames = _load_models(kind).get(model, {}).get("supported_frame_images") or []
-    return {name: "optional" if name in frames else "unused" for name in ("first_frame", "last_frame")}
+    entry = _load_models(kind).get(model, {})
+    frames = entry.get("supported_frame_images") or []
+    uses = {name: "optional" if name in frames else "unused" for name in ("first_frame", "last_frame")}
+    # Video and audio references only go to models that list the modality, POST /videos rejects them otherwise.
+    modalities = {m.get("type") for m in entry.get("input_modalities") or []}
+    required = set(entry.get("required_input_modalities") or [])
+    for name, modality in (("reference_video", "video"), ("reference_audio", "audio")):
+        uses[name] = "required" if modality in required else "optional" if modality in modalities else "unused"
+    return uses
 
 
 def check_options(kind, model, **values):
