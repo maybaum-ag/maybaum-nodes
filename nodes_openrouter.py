@@ -2,14 +2,13 @@ import base64
 import time
 from io import BytesIO
 
-import requests
 import torch
 
 import comfy.model_management
 from comfy_api.latest import InputImpl, Types, io
-from comfy_api_nodes.util.conversions import audio_input_to_mp3, bytesio_to_image_tensor, tensor_to_data_uri, video_to_base64_string
+from comfy_api_nodes.util.conversions import bytesio_to_image_tensor, tensor_to_data_uri, video_to_base64_string
 
-from . import openrouter, sockets
+from . import errors, openrouter, sockets
 from .nodes_keys import OpenRouterKey
 
 # All values OpenRouter knows. web/openrouter_options.js shows only the ones the model allows,
@@ -36,12 +35,6 @@ def video_url(video):
     data = video_to_base64_string(video, Types.VideoContainer.MP4, Types.VideoCodec.H264)
     return {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{data}"}}
 
-
-def audio_url(audio):
-    # First clip of a batch. Seedance takes MP3 and WAV.
-    clip = {"waveform": audio["waveform"][:1], "sample_rate": audio["sample_rate"]}
-    data = base64.b64encode(audio_input_to_mp3(clip).getvalue()).decode()
-    return {"type": "audio_url", "audio_url": {"url": f"data:audio/mpeg;base64,{data}"}}
 
 
 def run_info(api_key, model, usage, start):
@@ -112,9 +105,12 @@ class MaybaumOpenRouterLLM(io.ComfyNode):
             payload["response_format"] = {"type": "json_object"}
 
         start = time.time()
-        data = openrouter.request(api_key, "POST", "/chat/completions", json=payload).json()
+        what = f"Text generation with '{model}'"
+        data = openrouter.request(api_key, what, "POST", "/chat/completions", json=payload).json()
         if not data.get("choices"):
-            raise RuntimeError(f"OpenRouter returned no answer for model '{model}': {data.get('error')}")
+            error = data.get("error")
+            reason = error.get("message", error) if isinstance(error, dict) else error
+            raise RuntimeError(f"{what} returned no answer. Run again or pick another model.\nDetails from OpenRouter: {reason or 'none'}")
         choice = data["choices"][0]
         info, ui = run_info(api_key, model, data.get("usage"), start)
         if usage := data.get("usage"):
@@ -151,7 +147,7 @@ class MaybaumOpenRouterImage(io.ComfyNode):
     @classmethod
     def validate_inputs(cls, model, aspect_ratio, resolution, quality, output_format, transparent_background, batch, reference_images=None, input_types=None):
         if transparent_background and output_format == "jpeg":
-            return "Transparent background does not work with output_format jpeg."
+            return "JPEG has no transparency. Set output_format to png or webp, or turn transparent_background off."
         checked = openrouter.check_options(
             "images", model, aspect_ratio=aspect_ratio, resolution=resolution, quality=quality,
             output_format=output_format, transparent_background=transparent_background, batch=batch,
@@ -178,7 +174,7 @@ class MaybaumOpenRouterImage(io.ComfyNode):
             payload["input_references"] = image_urls(reference_images.values())
 
         start = time.time()
-        data = openrouter.request(api_key, "POST", "/images", json=payload).json()
+        data = openrouter.request(api_key, f"Image generation with '{model}'", "POST", "/images", json=payload).json()
         images, masks = [], []
         for item in data["data"]:
             image = bytesio_to_image_tensor(BytesIO(base64.b64decode(item["b64_json"])))
@@ -210,9 +206,8 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
                 io.Int.Input("seed", default=0, min=0, max=2147483647, control_after_generate=True),
                 io.Image.Input("first_frame", optional=True),
                 io.Image.Input("last_frame", optional=True),
-                io.Video.Input("reference_video", optional=True, tooltip="Only for models with video references."),
+                io.Video.Input("reference_video", optional=True, tooltip="Not possible via OpenRouter, use fal Video."),
                 reference_input(),
-                io.Audio.Input("reference_audio", optional=True, tooltip="Only for models with audio references."),
             ],
             outputs=[io.Video.Output(), io.String.Output(display_name="info")],
         )
@@ -222,10 +217,17 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
         checked = openrouter.check_options("videos", model, duration=duration, resolution=resolution, aspect_ratio=aspect_ratio)
         if checked is not True:
             return checked
-        return sockets.check(model, openrouter.inputs("videos", model), sockets.linked(input_types))
+        linked = sockets.linked(input_types)
+        # POST /videos takes video references only as public HTTPS URLs, and OpenRouter's file upload takes no videos.
+        if "reference_video" in linked:
+            return (
+                "OpenRouter takes reference videos only as public HTTPS URLs, which this node cannot provide. "
+                "Disconnect reference_video, or use fal Video with a reference-to-video model, e.g. bytedance/seedance-2.5/us/reference-to-video."
+            )
+        return sockets.check(model, openrouter.inputs("videos", model), linked)
 
     @classmethod
-    def execute(cls, api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None, reference_audio=None):
+    def execute(cls, api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None):
         caps = openrouter.capabilities("videos", model)
         payload = {"model": model, "prompt": prompt}
         if duration != "auto":
@@ -243,29 +245,33 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
                 frames.append({**image_urls([image[:1]])[0], "frame_type": frame_type})
         if frames:
             payload["frame_images"] = frames
-        references = image_urls(reference_images.values()) if reference_images else []
-        if reference_video is not None:
-            references.append(video_url(reference_video))
-        if reference_audio is not None:
-            references.append(audio_url(reference_audio))
-        if references:
-            payload["input_references"] = references
+        if reference_images:
+            payload["input_references"] = image_urls(reference_images.values())
 
         start = time.time()
-        job = openrouter.request(api_key, "POST", "/videos", json=payload, timeout=120).json()
+        what = f"Video generation with '{model}'"
+        job = openrouter.request(api_key, what, "POST", "/videos", json=payload, timeout=120).json()
         job_id = job["id"]
         while job["status"] in ("pending", "in_progress"):
             if time.time() - start > VIDEO_TIMEOUT:
-                raise RuntimeError(f"Video job {job_id} not finished after {VIDEO_TIMEOUT // 60} min. Stopped waiting, the job may still run and be billed at OpenRouter.")
+                raise RuntimeError(
+                    f"{what} did not finish within {VIDEO_TIMEOUT // 60} min, so the node stopped waiting. "
+                    f"The job may still run and be billed at OpenRouter (job {job_id}). Check the activity page at OpenRouter before running again."
+                )
             time.sleep(5)
             comfy.model_management.throw_exception_if_processing_interrupted()
             try:
-                job = openrouter.request(api_key, "GET", f"/videos/{job_id}", timeout=60).json()
-            except (requests.ConnectionError, requests.Timeout):
+                job = openrouter.request(api_key, what, "GET", f"/videos/{job_id}", timeout=60).json()
+            except errors.Unreachable:
                 continue
         if job["status"] != "completed":
-            raise RuntimeError(f"Video job {job_id} · Status {job['status']}: {job.get('error')}")
+            error = job.get("error")
+            reason = error.get("message", error) if isinstance(error, dict) else error
+            raise RuntimeError(
+                f"{what} failed at the provider (status {job['status']}). Often the prompt or an input was rejected, e.g. by content moderation. "
+                f"Adjust the prompt or inputs, or pick another model.\nDetails from OpenRouter: {reason or 'none'}"
+            )
 
-        content = openrouter.request(api_key, "GET", f"/videos/{job_id}/content", params={"index": 0}).content
+        content = openrouter.request(api_key, what, "GET", f"/videos/{job_id}/content", params={"index": 0}).content
         info, ui = run_info(api_key, model, job.get("usage"), start)
         return io.NodeOutput(InputImpl.VideoFromFile(BytesIO(content)), info, ui=ui)

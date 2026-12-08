@@ -44,7 +44,7 @@ def model_payload(model, values):
         # "auto" is a real value only if the model offers it.
         if (value == "auto" and "auto" not in (param["enum"] or [])) or (widget == "target_fps" and value == 0):
             if param["required"]:
-                raise ValueError(f"{widget}: model '{model}' needs a value.")
+                raise ValueError(f"Model '{model}' needs a value for {widget}. Set {widget} to something other than auto.")
             continue
         # Empty text keeps the model default.
         if widget in ("prompt", "negative_prompt") and not value.strip():
@@ -58,17 +58,24 @@ def model_payload(model, values):
     return payload
 
 
+def not_loaded(model, e):
+    return (
+        f"Could not load the settings of model '{model}' from fal ({type(e).__name__}). Check the internet connection. "
+        "Without a loaded fal key, fal limits these requests: load a key, wait a minute, then run again."
+    )
+
+
 def check_values(model, values):
     try:
         params = fal.params(model)
     except requests.RequestException as e:
-        return f"Could not load parameters of '{model}' from fal: {type(e).__name__}"
+        return not_loaded(model, e)
     except (KeyError, IndexError, StopIteration):
-        return f"Model '{model}' is not available on fal."
+        return f"Model '{model}' is no longer offered by fal. Pick another model in the model list."
     # Widgets the model does not use are hidden and not sent, whatever they hold.
     for widget, value in values.items():
         if widget in params and value != "auto" and value not in params[widget]["enum"]:
-            return f"{widget} '{value}' is not possible with model '{model}'."
+            return f"Model '{model}' does not support {widget} '{value}'. Set {widget} to one of: {', '.join(dict.fromkeys(['auto', *params[widget]['enum']]))}."
     return True
 
 
@@ -78,7 +85,7 @@ def check_inputs(model, task, widgets, connected, given=()):
     try:
         uses = fal.uses(model, task)
     except requests.RequestException as e:
-        return f"Could not load parameters of '{model}' from fal: {type(e).__name__}"
+        return not_loaded(model, e)
     checked = sockets.check(model, uses, connected)
     if checked is not True:
         return checked
@@ -86,7 +93,7 @@ def check_inputs(model, task, widgets, connected, given=()):
     params = fal.params(model)
     provided = set(given) | {i["name"] for i in fal.image_inputs(model, task).values()} | {params[w]["name"] for w in widgets if w in params}
     if missing := required - provided:
-        return f"Model '{model}' needs {', '.join(sorted(missing))}, which this node does not provide."
+        return f"Model '{model}' needs {', '.join(sorted(missing))}, which this node cannot provide. Pick another model."
     return True
 
 
@@ -97,7 +104,7 @@ def upload_inputs(api_key, model, task, files):
     for name, items in files.items():
         param = found[name]
         if not param["list"] and len(items) > 1:
-            raise ValueError(f"Model '{model}' takes one file on {name}, got {len(items)}.")
+            raise ValueError(f"Model '{model}' takes only one file on {name}, but got {len(items)}. Connect a single one, not a batch.")
         upload = UPLOADS.get(name, upload_image)
         urls = [upload(api_key, item) for item in items]
         payload[param["name"]] = urls if param["list"] else urls[0]
@@ -113,8 +120,12 @@ def first_url(result, kind):
 def run_info(api_key, model, start, quantities):
     """Info text and the UI data that shows the run cost on the node. fal reports no cost per request,
     so it is the unit price times what the run produced."""
-    cost = fal.cost(model, quantities)
-    parts = [f"Alias: {api_key}", f"Model: {model}", f"Time: {time.time() - start:.1f} s"]
+    try:
+        cost = fal.cost(model, quantities)
+    except requests.RequestException:
+        # The result is paid for already, a missing price must not throw it away.
+        cost = ""
+    parts =[f"Alias: {api_key}", f"Model: {model}", f"Time: {time.time() - start:.1f} s"]
     if cost:
         parts.append(f"Cost: {cost}")
     return " · ".join(parts), {"maybaum_cost": [cost]}
@@ -251,7 +262,7 @@ class MaybaumFalImageInpaint(io.ComfyNode):
             return checked
         names, _ = fal.inputs(model)
         if not names & {"mask_url", "mask_image_url"}:
-            return f"Model '{model}' takes no mask."
+            return f"Model '{model}' cannot repaint a masked area. Pick an inpainting model."
         return check_inputs(model, "image_inpaint", INPAINT_WIDGETS, sockets.linked(input_types), given=("image_url", "mask_url", "mask_image_url"))
 
     @classmethod

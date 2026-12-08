@@ -69,7 +69,7 @@ async def add_key(request):
         return web.json_response({"error": "Enter an alias and a key."}, status=400)
     res = await asyncio.to_thread(_verify, provider, key)
     if not res.ok:
-        return web.json_response({"error": f"{PROVIDERS[provider]} rejected the key (status {res.status_code}). Nothing saved."}, status=400)
+        return web.json_response({"error": f"{PROVIDERS[provider]} rejected the key (status {res.status_code}). Check that you copied the whole key, then try again. Nothing was saved."}, status=400)
     result = {"alias": alias}
     if provider == "openrouter":
         info = res.json().get("data", {})
