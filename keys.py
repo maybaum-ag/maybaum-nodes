@@ -14,6 +14,8 @@ VERIFY = {
 # Keys live only in this process's RAM. Never store, log or return them.
 # provider -> {alias: key}
 _keys = {provider: {} for provider in PROVIDERS}
+# Called with (provider, alias) when a key is added, e.g. by jobs.py to continue jobs after a restart.
+listeners = []
 
 
 def _missing(provider, alias):
@@ -75,6 +77,8 @@ async def add_key(request):
         info = res.json().get("data", {})
         result.update(label=info.get("label"), limit_remaining=info.get("limit_remaining"), usage=info.get("usage"))
     _keys[provider][alias] = key
+    for listener in listeners:
+        listener(provider, alias)
     return web.json_response(result)
 
 

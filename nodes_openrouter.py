@@ -4,11 +4,10 @@ from io import BytesIO
 
 import torch
 
-import comfy.model_management
-from comfy_api.latest import InputImpl, Types, io
+from comfy_api.latest import Types, io
 from comfy_api_nodes.util.conversions import bytesio_to_image_tensor, tensor_to_data_uri, video_to_base64_string
 
-from . import errors, openrouter, sockets
+from . import errors, jobs, openrouter, parallel, sockets
 from .nodes_keys import OpenRouterKey
 
 # All values OpenRouter knows. web/openrouter_options.js shows only the ones the model allows,
@@ -82,6 +81,7 @@ class MaybaumOpenRouterLLM(io.ComfyNode):
         return sockets.check(model, openrouter.inputs("chat", model), sockets.linked(input_types))
 
     @classmethod
+    @parallel.node
     def execute(cls, api_key, prompt, system_prompt, model, reasoning_effort, temperature, max_tokens, seed, json_output, images=None, video=None):
         caps = openrouter.capabilities("chat", model)
         content = [{"type": "text", "text": prompt}]
@@ -157,6 +157,7 @@ class MaybaumOpenRouterImage(io.ComfyNode):
         return sockets.check(model, openrouter.inputs("images", model), sockets.linked(input_types))
 
     @classmethod
+    @parallel.node
     def execute(cls, api_key, prompt, model, aspect_ratio, resolution, quality, seed, output_format, transparent_background, batch, reference_images=None):
         payload = {"model": model, "prompt": prompt}
         for name, value in (("aspect_ratio", aspect_ratio), ("resolution", resolution), ("quality", quality), ("output_format", output_format)):
@@ -226,8 +227,9 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
             )
         return sockets.check(model, openrouter.inputs("videos", model), linked)
 
-    @classmethod
-    def execute(cls, api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None):
+    @staticmethod
+    def work(api_key, prompt, model, duration, resolution, aspect_ratio, generate_audio, seed, first_frame=None, last_frame=None, reference_video=None, reference_images=None):
+        """Generates the video. Returns the file content and describe(video) -> (info, cost)."""
         caps = openrouter.capabilities("videos", model)
         payload = {"model": model, "prompt": prompt}
         if duration != "auto":
@@ -249,29 +251,56 @@ class MaybaumOpenRouterVideo(io.ComfyNode):
             payload["input_references"] = image_urls(reference_images.values())
 
         start = time.time()
-        what = f"Video generation with '{model}'"
-        job = openrouter.request(api_key, what, "POST", "/videos", json=payload, timeout=120).json()
-        job_id = job["id"]
-        while job["status"] in ("pending", "in_progress"):
-            if time.time() - start > VIDEO_TIMEOUT:
-                raise RuntimeError(
-                    f"{what} did not finish within {VIDEO_TIMEOUT // 60} min, so the node stopped waiting. "
-                    f"The job may still run and be billed at OpenRouter (job {job_id}). Check the activity page at OpenRouter before running again."
-                )
-            time.sleep(5)
-            comfy.model_management.throw_exception_if_processing_interrupted()
-            try:
-                job = openrouter.request(api_key, what, "GET", f"/videos/{job_id}", timeout=60).json()
-            except errors.Unreachable:
-                continue
-        if job["status"] != "completed":
-            error = job.get("error")
-            reason = error.get("message", error) if isinstance(error, dict) else error
-            raise RuntimeError(
-                f"{what} failed at the provider (status {job['status']}). Often the prompt or an input was rejected, e.g. by content moderation. "
-                f"Adjust the prompt or inputs, or pick another model.\nDetails from OpenRouter: {reason or 'none'}"
-            )
+        job = openrouter.request(api_key, video_what(model), "POST", "/videos", json=payload, timeout=120).json()
+        parallel.remember({"provider": "openrouter", "job_id": job["id"]})
+        return finish_video(api_key, model, job, start)
 
-        content = openrouter.request(api_key, what, "GET", f"/videos/{job_id}/content", params={"index": 0}).content
+    @classmethod
+    @parallel.node
+    def execute(cls, **inputs):
+        return jobs.video_result(*cls.work(**inputs))
+
+
+def video_what(model):
+    return f"Video generation with '{model}'"
+
+
+def finish_video(api_key, model, job, start):
+    """Waits for a video job at OpenRouter and downloads it. Returns the file content and describe(video)."""
+    what = video_what(model)
+    job_id = job["id"]
+    while job["status"] in ("pending", "in_progress"):
+        if time.time() - start > VIDEO_TIMEOUT:
+            raise RuntimeError(
+                f"{what} did not finish within {VIDEO_TIMEOUT // 60} min, so the node stopped waiting. "
+                f"The job may still run and be billed at OpenRouter (job {job_id}). Check the activity page at OpenRouter before running again."
+            )
+        time.sleep(5)
+        parallel.check_interrupted()
+        try:
+            job = openrouter.request(api_key, what, "GET", f"/videos/{job_id}", timeout=60).json()
+        except errors.Unreachable:
+            continue
+    if job["status"] != "completed":
+        error = job.get("error")
+        reason = error.get("message", error) if isinstance(error, dict) else error
+        raise RuntimeError(
+            f"{what} failed at the provider (status {job['status']}). Often the prompt or an input was rejected, e.g. by content moderation. "
+            f"Adjust the prompt or inputs, or pick another model.\nDetails from OpenRouter: {reason or 'none'}"
+        )
+
+    content = openrouter.request(api_key, what, "GET", f"/videos/{job_id}/content", params={"index": 0}).content
+
+    def describe(video):
         info, ui = run_info(api_key, model, job.get("usage"), start)
-        return io.NodeOutput(InputImpl.VideoFromFile(BytesIO(content)), info, ui=ui)
+        return info, ui["maybaum_cost"][0]
+
+    return content, describe
+
+
+def resume_video(job):
+    """Continues a background job after a restart, from the job id OpenRouter gave."""
+    return finish_video(job["alias"], job["model"], {"id": job["handle"]["job_id"], "status": "pending"}, time.time())
+
+
+jobs.resumers["openrouter"] = resume_video
