@@ -10,6 +10,10 @@ const NODES = {
     MaybaumFalImageInpaint: "image_inpaint",
     MaybaumFalImage: "image",
     MaybaumFalVideo: "video",
+    // Submit variants, see nodes_jobs.py: same widgets, the work runs as a background job.
+    MaybaumFalVideoSubmit: "video",
+    MaybaumFalVideoUpscaleSubmit: "video_upscale",
+    MaybaumFalVideoInterpolateSubmit: "video_interpolate",
 };
 const WIDGETS = [
     "upscale_factor", "variant", "target_resolution", "creativity", "prompt", "negative_prompt", "strength", "seed", "target_fps", "frames_between", "slowdown_factor",

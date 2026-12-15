@@ -42,6 +42,8 @@ const NODES = {
         cost: ["duration", "resolution", "generate_audio"],
     },
 };
+// Submit variant, see nodes_jobs.py: same widgets, the work runs as a background job.
+NODES.MaybaumOpenRouterVideoSubmit = NODES.MaybaumOpenRouterVideo;
 const CACHE_MS = 10 * 60 * 1000;
 const capabilities = {};
 

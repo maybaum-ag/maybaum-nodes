@@ -9,7 +9,7 @@ from server import PromptServer
 
 import comfy.model_management
 
-from . import errors, keys
+from . import errors, keys, parallel
 
 API_URL = "https://api.fal.ai/v1"
 QUEUE_URL = "https://queue.fal.run"
@@ -286,9 +286,22 @@ def upload(alias, data, content_type, file_name):
 
 def run(alias, endpoint_id, payload):
     """Runs a model through the fal queue and returns its result."""
+    return wait(alias, endpoint_id, submit(alias, endpoint_id, payload))
+
+
+def submit(alias, endpoint_id, payload):
+    """Puts a job into the fal queue. Returns request_id and the URLs for status, result and cancel."""
+    headers = {"Authorization": f"Key {keys.get(alias, 'fal')}", "X-Fal-Object-Lifecycle-Preference": LIFECYCLE}
+    job = errors.send("fal", f"Model '{endpoint_id}'", "POST", f"{QUEUE_URL}/{endpoint_id}", headers=headers, json=payload, timeout=120).json()
+    job = {k: job[k] for k in ("request_id", "status_url", "response_url", "cancel_url")}
+    parallel.remember({"provider": "fal", "endpoint_id": endpoint_id, **job})
+    return job
+
+
+def wait(alias, endpoint_id, job):
+    """Waits for a submitted job and returns its result."""
     what = f"Model '{endpoint_id}'"
     headers = {"Authorization": f"Key {keys.get(alias, 'fal')}"}
-    job = errors.send("fal", what, "POST", f"{QUEUE_URL}/{endpoint_id}", headers={**headers, "X-Fal-Object-Lifecycle-Preference": LIFECYCLE}, json=payload, timeout=120).json()
     start = time.time()
     status = "IN_QUEUE"
     while status in ("IN_QUEUE", "IN_PROGRESS"):
@@ -299,7 +312,7 @@ def run(alias, endpoint_id, payload):
             )
         time.sleep(3)
         try:
-            comfy.model_management.throw_exception_if_processing_interrupted()
+            parallel.check_interrupted()
         except comfy.model_management.InterruptProcessingException:
             requests.put(job["cancel_url"], headers=headers, timeout=30)
             raise

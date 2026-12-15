@@ -5,10 +5,10 @@ import requests
 import torch
 
 import comfy.utils
-from comfy_api.latest import InputImpl, Types, io
+from comfy_api.latest import Types, io
 from comfy_api_nodes.util.conversions import audio_input_to_mp3, bytesio_to_image_tensor, tensor_to_bytesio
 
-from . import fal, sockets
+from . import fal, jobs, parallel, sockets
 from .nodes_keys import FalKey
 from .nodes_openrouter import reference_input
 
@@ -135,10 +135,28 @@ def image_quantities(images):
     return {"image": images.shape[0], "megapixel": images.shape[0] * images.shape[1] * images.shape[2] / 1e6}
 
 
-def video_output(api_key, model, start, content):
-    video = InputImpl.VideoFromFile(BytesIO(content))
-    info, ui = run_info(api_key, model, start, {"video": 1, "second": float(video.get_duration())})
-    return io.NodeOutput(video, info, ui=ui)
+def video_describe(api_key, model, start):
+    """describe(video) -> (info, cost) for a fal video result. The cost depends on its length."""
+
+    def describe(video):
+        info, ui = run_info(api_key, model, start, {"video": 1, "second": float(video.get_duration())})
+        return info, ui["maybaum_cost"][0]
+
+    return describe
+
+
+def finish_video(api_key, model, job, start):
+    """Waits for a submitted fal video job and downloads it. Returns the file content and describe(video)."""
+    result = fal.wait(api_key, model, job)
+    return fal.download(first_url(result, "video")), video_describe(api_key, model, start)
+
+
+def resume_video(job):
+    """Continues a background job after a restart, from the request fal gave."""
+    return finish_video(job["alias"], job["model"], job["handle"], time.time())
+
+
+jobs.resumers["fal"] = resume_video
 
 
 def upload_video(api_key, video):
@@ -148,11 +166,11 @@ def upload_video(api_key, video):
     return fal.upload(api_key, buffer.getvalue(), "video/mp4", "input.mp4")
 
 
-def run_video(api_key, model, values, video):
+def video_work(api_key, video, model, **values):
+    """Upscale and interpolate: one video in, one video out."""
     start = time.time()
     payload = {"video_url": upload_video(api_key, video), **model_payload(model, values)}
-    result = fal.run(api_key, model, payload)
-    return video_output(api_key, model, start, fal.download(first_url(result, "video")))
+    return finish_video(api_key, model, fal.submit(api_key, model, payload), start)
 
 
 def video_schema(node_id, display_name, description, widgets):
@@ -217,6 +235,7 @@ class MaybaumFalImageUpscale(io.ComfyNode):
         return check_values(model, {"variant": variant, "target_resolution": target_resolution})
 
     @classmethod
+    @parallel.node
     def execute(cls, api_key, image, model, **values):
         start = time.time()
         params = model_payload(model, values)
@@ -266,6 +285,7 @@ class MaybaumFalImageInpaint(io.ComfyNode):
         return check_inputs(model, "image_inpaint", INPAINT_WIDGETS, sockets.linked(input_types), given=("image_url", "mask_url", "mask_image_url"))
 
     @classmethod
+    @parallel.node
     def execute(cls, api_key, image, mask, model, keep_unmasked, reference_image=None, **values):
         start = time.time()
         names, _ = fal.inputs(model)
@@ -301,9 +321,12 @@ class MaybaumFalVideoUpscale(io.ComfyNode):
     def validate_inputs(cls, model, variant, target_resolution):
         return check_values(model, {"variant": variant, "target_resolution": target_resolution})
 
+    work = staticmethod(video_work)
+
     @classmethod
-    def execute(cls, api_key, video, model, **values):
-        return run_video(api_key, model, values, video)
+    @parallel.node
+    def execute(cls, **inputs):
+        return jobs.video_result(*cls.work(**inputs))
 
 
 class MaybaumFalVideoInterpolate(io.ComfyNode):
@@ -319,9 +342,12 @@ class MaybaumFalVideoInterpolate(io.ComfyNode):
     def validate_inputs(cls, model, variant):
         return check_values(model, {"variant": variant})
 
+    work = staticmethod(video_work)
+
     @classmethod
-    def execute(cls, api_key, video, model, **values):
-        return run_video(api_key, model, values, video)
+    @parallel.node
+    def execute(cls, **inputs):
+        return jobs.video_result(*cls.work(**inputs))
 
 
 IMAGE_WIDGETS = ("prompt", "negative_prompt", "aspect_ratio", "image_size", "resolution", "batch", "seed")
@@ -352,6 +378,7 @@ class MaybaumFalImage(io.ComfyNode):
         return check_inputs(model, "image", IMAGE_WIDGETS, sockets.linked(input_types))
 
     @classmethod
+    @parallel.node
     def execute(cls, api_key, model, reference_images=None, **values):
         start = time.time()
         payload = model_payload(model, values)
@@ -408,8 +435,9 @@ class MaybaumFalVideo(io.ComfyNode):
             return checked
         return check_inputs(model, "video", VIDEO_WIDGETS, sockets.linked(input_types))
 
-    @classmethod
-    def execute(cls, api_key, model, first_frame=None, last_frame=None, reference_images=None, reference_videos=None, reference_audio=None, **values):
+    @staticmethod
+    def work(api_key, model, first_frame=None, last_frame=None, reference_images=None, reference_videos=None, reference_audio=None, **values):
+        """Generates the video. Returns the file content and describe(video) -> (info, cost)."""
         start = time.time()
         payload = model_payload(model, values)
         files = {name: [image[0]] for name, image in (("first_frame", first_frame), ("last_frame", last_frame)) if image is not None}
@@ -420,5 +448,9 @@ class MaybaumFalVideo(io.ComfyNode):
         if reference_audio:
             files["reference_audio"] = [clip for audio in reference_audio.values() if audio is not None for clip in split_audio(audio)]
         payload.update(upload_inputs(api_key, model, "video", {name: items for name, items in files.items() if items}))
-        result = fal.run(api_key, model, payload)
-        return video_output(api_key, model, start, fal.download(first_url(result, "video")))
+        return finish_video(api_key, model, fal.submit(api_key, model, payload), start)
+
+    @classmethod
+    @parallel.node
+    def execute(cls, **inputs):
+        return jobs.video_result(*cls.work(**inputs))
